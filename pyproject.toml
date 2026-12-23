@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sysu-paper-sync"
+version = "1.4.0"
+description = "On-demand, verified publication of local LaTeX changes to SYSU LaTeX"
+requires-python = ">=3.8"
+
+[project.scripts]
+paper-sync = "paper_sync:main"
+sysu-paper-native = "paper_bridge:host_main"
+paper-sync-mcp = "paper_mcp:main"
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.12,<2; python_version >= '3.10'"]
+
+[tool.setuptools]
+py-modules = ["paper_sync", "paper_bridge", "paper_mcp"]
+packages = ["sysu_paper_extension"]
+
+[tool.setuptools.package-data]
+sysu_paper_extension = ["*.js", "*.mjs", "manifest.json"]
