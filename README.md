@@ -7,6 +7,7 @@
 - **复用 Chrome 登录态**：通过 Chrome MV3 扩展与 Native Messaging 复用已登录的校园网会话，无需导出 Cookie，支持多 Chrome Profile 自动切换。
 - **冲突保护与回读校验**：仅上传指定文件，绝不自动删除远端文件；上传前查冲突，上传后通过 SHA-256 逐字节回读校验并自动清理历史批次，中断可 `resume` 续传。
 - **远程编译**：触发服务端编译（超时 300s，管道 360s）并原子下载 PDF 与日志，编译失败直接返回 `log_tail`。
+- **拉取评论与建议**：通过 `comments` / `list_comments` 读取网页端行内评论（文件、行号列号、划词原文、回复串、解决状态）及 Track Changes 修订建议。
 
 ## 安装与配置
 
@@ -30,7 +31,7 @@ powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -WithMcp
 1. 在 Chrome 中登录 `https://latex.sysu.edu.cn`。
 2. 打开 `chrome://extensions`，开启 **开发者模式**。
 3. 点击 **加载已解压的扩展程序**，选择目录 `%LOCALAPPDATA%\SYSUPaperSync\chrome-extension`。
-4. 确认显示 **SYSU LaTeX 后台发布 v1.4.0**。
+4. 确认显示 **SYSU LaTeX 后台发布 v1.5.0**。
 
 > 升级插件前若 Chrome 正在运行，建议先停用该扩展或关闭 Chrome，升级后在扩展页刷新即可。
 
@@ -63,6 +64,7 @@ $worktree = "<本地论文源码目录绝对路径>"
 | `resume` | 续传中断或未完成批次 | `<round_id>` |
 | `download` | 下载远端源码 ZIP，不修改本地目录 | `<output.zip>` |
 | `compile` | 远程编译并下载 PDF / 日志 | `[--pdf <out.pdf>]`、`[--log <out.log>]` |
+| `comments` | 拉取行内评论与 Track Changes 修订建议 | `[--file <相对路径>]`、`[--all]`（含已解决评论） |
 | `set-transport` | 切换传输模式 | `background \| https` |
 
 ### 退出码
@@ -92,7 +94,7 @@ $worktree = "<本地论文源码目录绝对路径>"
 }
 ```
 
-工具列表：`publication_status`、`list_project_files`、`local_changes`、`publish_files`、`resume_publication`、`download_snapshot`、`compile_project`。
+工具列表：`publication_status`、`list_project_files`、`local_changes`、`publish_files`、`resume_publication`、`download_snapshot`、`compile_project`、`list_comments`。
 
 ### Agent Skill
 
@@ -101,6 +103,7 @@ $worktree = "<本地论文源码目录绝对路径>"
 ## 说明
 
 - 不自动删除或重命名远端文件，此类操作请在网页端完成。
+- `publish` 使用整文件上传，若文档存在未解决的行内批注或未接受的 Track Changes，建议先 `comments` / `download` 核对后再发布，避免影响批注定位或覆盖建议。
 - `compile` 编译网页端设置的默认主文档；常见 LaTeX 文本要求 UTF-8 并自动规范化 CRLF 为 LF。
 - Chrome 扩展仅申请 `nativeMessaging`、`alarms` 与 `https://latex.sysu.edu.cn/*` 权限；本机 `bridge.json` 含管道密钥，切勿提交到仓库。
 - 若有校方独立邮箱密码账号，可配合 Node 22+ 与 `@aloth/olcli@0.19.0` 使用 `setup-https` / `set-transport https` / `login` 在无 Chrome 环境下发布。

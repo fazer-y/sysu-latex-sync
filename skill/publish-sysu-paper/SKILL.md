@@ -57,10 +57,15 @@ $ps = "$env:LOCALAPPDATA\SYSUPaperSync\runtime\Scripts\paper-sync.exe"
 - 在中大 LaTeX 服务器触发编译（编译超时 300s），成功后原子写入本地 PDF（校验 `%PDF-` 头并返回字节数与 SHA-256）。
 - 若编译失败，退出码为 `1`，返回 `status: "compile_failed"` 与 `log_tail`（日志末尾关键报错行），可直接定位并修复 LaTeX 语法错误。
 
-### 4. 查询远端文件清单
+### 4. 查询远端文件清单与评论建议
 ```powershell
 & $ps --worktree <本机镜像> list-files
+& $ps --worktree <本机镜像> comments              # 仅未解决评论 + Track Changes 建议
+& $ps --worktree <本机镜像> comments --all        # 含已解决评论
+& $ps --worktree <本机镜像> comments --file main.tex
 ```
+- `comments` 返回每条评论的文件、起止行列号、划词原文 `quote`、上下文 `context`、消息串 `messages` 以及 Track Changes `changes`。
+- 若文档存在未处理的网页端评论或 Track Changes，建议先 `comments` / `download` 核对后再 `publish`，避免整文件替换影响批注定位。
 
 ---
 

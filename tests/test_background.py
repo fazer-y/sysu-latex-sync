@@ -77,10 +77,22 @@ class School(BaseHTTPRequestHandler):
                        for name in sorted(site.files)]
             result = {"project_id": getattr(site, "listing_project", PROJECT), "entities": listing}
             return self.reply(200, json.dumps(result).encode())
-        tree = {"_id": PROJECT, "rootFolder": [site.tree]}
+        if uri.path == BASE + "/threads":
+            return self.reply(200, json.dumps(getattr(site, "threads", {})).encode())
+        tree = {
+            "_id": PROJECT,
+            "rootFolder": [site.tree],
+            "owner": getattr(site, "owner", {"_id": "u" * 24, "first_name": "Advisor", "last_name": "Wang"}),
+            "members": getattr(site, "members", []),
+        }
         if uri.path == "/socket.io/1/" and parse_qs(uri.query).get("projectId") == [PROJECT]:
+            site.socket_queue = []
             return self.reply(200, b"testsession:15:45:xhr-polling", "text/plain")
         if uri.path == "/socket.io/1/xhr-polling/testsession":
+            queue_list = getattr(site, "socket_queue", None)
+            if queue_list:
+                packet = queue_list.pop(0)
+                return self.reply(200, packet.encode("utf-8"), "text/plain")
             event = "5:::" + json.dumps({"name": "joinProjectResponse", "args": [{"project": tree}]}, ensure_ascii=False)
             frames = "\ufffd3\ufffd1::\ufffd" + str(len(event.encode("utf-16-le")) // 2) + "\ufffd" + event
             return self.reply(200, frames.encode(), "text/plain")
@@ -104,7 +116,18 @@ class School(BaseHTTPRequestHandler):
     def do_POST(self):
         site = self.server
         if urlsplit(self.path).path == "/socket.io/1/xhr-polling/testsession":
-            self.rfile.read(int(self.headers["Content-Length"]))
+            raw = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8", errors="replace")
+            if raw.startswith("5:") and "+::" in raw:
+                head, rest = raw.split("+::", 1)
+                ack_id = head.split(":", 1)[1]
+                payload = json.loads(rest)
+                if payload.get("name") == "joinDoc":
+                    doc_id = payload["args"][0]
+                    doc_info = getattr(site, "doc_state", {}).get(doc_id, {"lines": [], "ranges": {}})
+                    ack = "6:::" + ack_id + "+" + json.dumps(
+                        [None, doc_info["lines"], 1, [], doc_info["ranges"]], ensure_ascii=False
+                    )
+                    site.socket_queue.append(ack)
             return self.reply(200, b"1", "text/plain")
         if self.headers.get("X-Csrf-Token") != "fixture-csrf" or site.expired:
             return self.reply(403, b"{}")
@@ -287,6 +310,65 @@ class Publication(unittest.TestCase):
                 rounds_dir = Path(bound["state"]) / "rounds"
                 remaining = list(rounds_dir.iterdir()) if rounds_dir.is_dir() else []
                 self.assertEqual(remaining, [])
+
+                # Fetch inline review comments (including UTF-8 wire encoding) & Track Changes suggestions.
+                doc_main_id = "d" * 24
+                site.tree["docs"] = [{"_id": doc_main_id, "name": "main.tex"}]
+                wire_line2 = "这里测试 the typeset article 结尾".encode("utf-8").decode("latin1")
+                wire_quote = "the typeset article".encode("utf-8").decode("latin1")
+                wire_ins = "建议修改".encode("utf-8").decode("latin1")
+                line1 = "First line"
+                offset_quote = len(line1) + 1 + len("这里测试 ")
+                site.doc_state = {
+                    doc_main_id: {
+                        "lines": [line1, wire_line2],
+                        "ranges": {
+                            "comments": [
+                                {"id": "c1", "op": {"p": offset_quote, "c": wire_quote, "t": "t_open"}},
+                            ],
+                            "changes": [
+                                {"id": "ch1", "op": {"p": 0, "i": wire_ins},
+                                 "metadata": {"user_id": "u" * 24, "ts": 1735094160000}},
+                            ],
+                        },
+                    }
+                }
+                site.threads = {
+                    "t_open": {
+                        "resolved": False,
+                        "messages": [{
+                            "id": "m1", "timestamp": 1735094160000, "content": "1111，测试",
+                            "user": {"id": "u" * 24, "first_name": "Reviewer"}
+                        }],
+                    },
+                    "t_done": {
+                        "resolved": True,
+                        "resolved_by_user": {"id": "u" * 24, "first_name": "Reviewer"},
+                        "resolved_at": 1735094200000,
+                        "messages": [{
+                            "id": "m2", "timestamp": 1735094100000, "content": "已处理意见",
+                            "user": {"id": "u" * 24, "first_name": "Reviewer"}
+                        }],
+                    },
+                }
+                open_rev = cli("--worktree", str(paper2), "comments")
+                self.assertEqual(open_rev["status"], "ok")
+                self.assertEqual(open_rev["open_comment_count"], 1)
+                self.assertEqual(open_rev["resolved_comment_count"], 1)
+                self.assertEqual(open_rev["comment_count"], 1)
+                self.assertEqual(open_rev["comments"][0]["file"], "main.tex")
+                self.assertEqual(open_rev["comments"][0]["start_line"], 2)
+                self.assertEqual(open_rev["comments"][0]["quote"], "the typeset article")
+                self.assertEqual(open_rev["comments"][0]["messages"][0]["content"], "1111，测试")
+                self.assertEqual(open_rev["change_count"], 1)
+                self.assertEqual(open_rev["changes"][0]["type"], "insert")
+                self.assertEqual(open_rev["changes"][0]["text"], "建议修改")
+                self.assertEqual(open_rev["changes"][0]["author"], "Advisor Wang")
+
+                all_rev = cli("--worktree", str(paper2), "comments", "--all")
+                self.assertEqual(all_rev["comment_count"], 2)
+                only_file = cli("--worktree", str(paper2), "comments", "--file", "main.tex", "--all")
+                self.assertEqual(only_file["comment_count"], 1)
             finally:
                 process.stdin.close()
                 try:

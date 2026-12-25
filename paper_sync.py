@@ -2,6 +2,7 @@
 """Publish selected files from a local manuscript mirror to SYSU LaTeX."""
 
 import argparse
+import datetime
 import errno
 import hashlib
 import json
@@ -378,6 +379,9 @@ class HttpsCLI:
     def output(self, path, output_url):
         self.request("output", str(path), output_url)
 
+    def review(self, path, file_path=None):
+        self.request("review", str(path), file_path or "")
+
     def upload(self, path, name):
         self.request("upload", str(path), name, mimetypes.guess_type(name)[0] or "application/octet-stream")
 
@@ -411,6 +415,153 @@ def list_files(root, project, mode):
             raise BridgeError("unexpected_response", "Invalid entry in the project file list.")
         files.append({"path": item["path"].lstrip("/"), "type": item["type"]})
     return {"status": "listed", "project": project, "count": len(files), "files": files}
+
+
+def format_timestamp(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        seconds = value / 1000.0 if value > 1e11 else float(value)
+        return datetime.datetime.fromtimestamp(seconds, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return str(value)
+
+
+def format_author(user, users_map=None):
+    if isinstance(user, dict):
+        full = " ".join(part for part in (user.get("first_name"), user.get("last_name")) if part).strip()
+        return full or user.get("name") or user.get("email") or user.get("id") or user.get("_id")
+    if isinstance(user, str) and users_map and user in users_map:
+        return format_author(users_map[user])
+    return str(user) if user else None
+
+
+def fetch_comments(root, project, mode, file_path=None, include_resolved=False):
+    from paper_bridge import BridgeError
+    target_file = file_path.replace("\\", "/").lstrip("/") if file_path else None
+    with tempfile.TemporaryDirectory(dir=root) as temporary:
+        path = Path(temporary) / "review.json"
+        transport_for(root, project, mode).review(path, target_file)
+        try:
+            payload = json.loads(path.read_bytes())
+        except ValueError as exc:
+            raise BridgeError("unexpected_response", "The review payload was not valid JSON.") from exc
+    if not isinstance(payload, dict):
+        raise BridgeError("unexpected_response", "Unexpected review response.")
+
+    threads = payload.get("threads") if isinstance(payload.get("threads"), dict) else {}
+    users_map = payload.get("users") if isinstance(payload.get("users"), dict) else {}
+    anchors = payload.get("comment_anchors") if isinstance(payload.get("comment_anchors"), list) else []
+    raw_changes = payload.get("changes") if isinstance(payload.get("changes"), list) else []
+
+    def build_messages(thread_obj):
+        msgs = []
+        for msg in (thread_obj.get("messages") or []):
+            if not isinstance(msg, dict):
+                continue
+            msgs.append({
+                "id": msg.get("id"),
+                "timestamp": format_timestamp(msg.get("timestamp")),
+                "author": format_author(msg.get("user"), users_map),
+                "content": msg.get("content", ""),
+            })
+        return msgs
+
+    all_comments = []
+    seen_threads = set()
+    for anchor in anchors:
+        if not isinstance(anchor, dict):
+            continue
+        tid = anchor.get("thread_id")
+        if tid:
+            seen_threads.add(tid)
+        thread = threads.get(tid) if (tid and isinstance(threads.get(tid), dict)) else {}
+        resolved = bool(thread.get("resolved", False))
+        all_comments.append({
+            "thread_id": tid,
+            "id": anchor.get("id"),
+            "file": anchor.get("file"),
+            "start_line": anchor.get("start_line"),
+            "start_col": anchor.get("start_col"),
+            "end_line": anchor.get("end_line"),
+            "end_col": anchor.get("end_col"),
+            "quote": anchor.get("quote", ""),
+            "context": anchor.get("context", ""),
+            "resolved": resolved,
+            "resolved_by": format_author(thread.get("resolved_by_user"), users_map),
+            "resolved_at": format_timestamp(thread.get("resolved_at")),
+            "messages": build_messages(thread),
+        })
+
+    if not target_file:
+        for tid, thread in sorted(threads.items()):
+            if tid in seen_threads or not isinstance(thread, dict):
+                continue
+            resolved = bool(thread.get("resolved", False))
+            all_comments.append({
+                "thread_id": tid,
+                "id": None,
+                "file": None,
+                "start_line": None,
+                "start_col": None,
+                "end_line": None,
+                "end_col": None,
+                "quote": "",
+                "context": "",
+                "resolved": resolved,
+                "resolved_by": format_author(thread.get("resolved_by_user"), users_map),
+                "resolved_at": format_timestamp(thread.get("resolved_at")),
+                "messages": build_messages(thread),
+            })
+
+    all_comments.sort(key=lambda c: (
+        c.get("file") or "\uffff",
+        c.get("start_line") or 0,
+        c.get("start_col") or 0,
+        c.get("thread_id") or c.get("id") or "",
+    ))
+    open_count = sum(1 for c in all_comments if not c["resolved"])
+    resolved_count = sum(1 for c in all_comments if c["resolved"])
+    visible_comments = all_comments if include_resolved else [c for c in all_comments if not c["resolved"]]
+
+    changes = []
+    for item in raw_changes:
+        if not isinstance(item, dict):
+            continue
+        changes.append({
+            "id": item.get("id"),
+            "file": item.get("file"),
+            "type": item.get("type"),
+            "start_line": item.get("start_line"),
+            "start_col": item.get("start_col"),
+            "end_line": item.get("end_line"),
+            "end_col": item.get("end_col"),
+            "text": item.get("text", ""),
+            "context": item.get("context", ""),
+            "author": format_author(item.get("user_id"), users_map),
+            "timestamp": format_timestamp(item.get("timestamp")),
+        })
+    changes.sort(key=lambda c: (
+        c.get("file") or "\uffff",
+        c.get("start_line") or 0,
+        c.get("start_col") or 0,
+        c.get("id") or "",
+    ))
+
+    result = {
+        "status": "ok",
+        "project": project,
+        "threads_supported": bool(payload.get("threads_supported", True)),
+        "scanned_docs": payload.get("scanned_docs", []),
+        "comments": visible_comments,
+        "changes": changes,
+        "comment_count": len(visible_comments),
+        "open_comment_count": open_count,
+        "resolved_comment_count": resolved_count,
+        "change_count": len(changes),
+    }
+    if payload.get("doc_errors"):
+        result["doc_errors"] = payload["doc_errors"]
+    return result
 
 
 def download_snapshot(root, project, mode, destination):
@@ -581,6 +732,10 @@ def main():
     comp = actions.add_parser("compile", help="Compile the bound project on SYSU LaTeX and optionally download PDF/log.")
     comp.add_argument("--pdf", type=Path, help="Destination path for the compiled PDF.")
     comp.add_argument("--log", type=Path, help="Destination path for the compiler log.")
+    rev = actions.add_parser("comments", help="Fetch review comments and tracked-change suggestions from SYSU LaTeX.")
+    rev.add_argument("--file", dest="file_path", help="Optional project-relative document path to scan only one file.")
+    rev.add_argument("--all", dest="include_resolved", action="store_true",
+                     help="Include resolved comment threads in addition to open comments.")
     bridge = actions.add_parser("setup-bridge", help="Register a user-local Chrome Native Messaging host.")
     bridge.add_argument("--project", help="Optional SYSU LaTeX project URL to authorize.")
     cli_setup = actions.add_parser("setup-https", help="Select a local Node runtime and olcli CLI entry file.")
@@ -643,6 +798,8 @@ def main():
                 result, code = download_snapshot(root, project, transport, args.output), 0
             elif args.action == "compile":
                 result, code = compile_project(root, project, transport, args.pdf, args.log)
+            elif args.action == "comments":
+                result, code = fetch_comments(root, project, transport, args.file_path, args.include_resolved), 0
             elif args.action == "login":
                 client = HttpsCLI(root, project)
                 client.login(args.email)

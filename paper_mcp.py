@@ -85,6 +85,16 @@ def main():
             arguments.extend(["--log", log_path])
         return await invoke(*arguments)
 
+    @server.tool()
+    async def list_comments(file_path: str = "", include_resolved: bool = False) -> dict:
+        """Fetch review comments (with file, line/col, quoted text, messages) and tracked-change suggestions."""
+        arguments = ["comments"]
+        if file_path:
+            arguments.extend(["--file", file_path])
+        if include_resolved:
+            arguments.append("--all")
+        return await invoke(*arguments)
+
     server.run(transport="stdio")
 
 

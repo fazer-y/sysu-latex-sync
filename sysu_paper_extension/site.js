@@ -32,6 +32,88 @@ function metadata(html) {
   return result;
 }
 
+function decodeWireText(value) {
+  if (typeof value !== "string" || !value) return value ?? "";
+  let hasHighByte = false;
+  const bytes = new Uint8Array(value.length);
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code > 0xff) return value;
+    if (code >= 0x80) hasHighByte = true;
+    bytes[i] = code;
+  }
+  if (!hasHighByte) return value;
+  try {
+    return new TextDecoder("utf-8", {fatal: true}).decode(bytes);
+  } catch {
+    return value;
+  }
+}
+
+function collectDocs(folder, prefix = "", out = []) {
+  if (!folder || typeof folder !== "object") return out;
+  for (const doc of folder.docs || []) {
+    if (doc && objectId.test(doc._id) && typeof doc.name === "string") {
+      out.push({id: doc._id, path: prefix + doc.name});
+    }
+  }
+  for (const child of folder.folders || []) {
+    if (child && typeof child.name === "string") {
+      collectDocs(child, prefix + child.name + "/", out);
+    }
+  }
+  return out;
+}
+
+function locateSpan(lines, offset, length) {
+  const safeOffset = Math.max(0, Number.isFinite(offset) ? offset : 0);
+  const safeLen = Math.max(0, Number.isFinite(length) ? length : 0);
+  const findPos = target => {
+    let pos = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const lineLen = lines[i].length;
+      if (target <= pos + lineLen) return {line: i + 1, col: target - pos + 1};
+      pos += lineLen + 1; // '\n'
+    }
+    const lastIdx = Math.max(0, lines.length - 1);
+    return {line: lastIdx + 1, col: (lines[lastIdx]?.length ?? 0) + 1};
+  };
+  const start = findPos(safeOffset);
+  const end = safeLen > 0 ? findPos(safeOffset + safeLen) : start;
+  const startLineIdx = start.line - 1;
+  const endLineIdx = Math.min(end.line - 1, startLineIdx + 2);
+  let context;
+  if (startLineIdx === endLineIdx) {
+    const lineText = lines[startLineIdx] ?? "";
+    if (lineText.length <= 360) {
+      context = lineText;
+    } else {
+      const from = Math.max(0, start.col - 1 - 160);
+      const to = Math.min(lineText.length, end.col - 1 + 160);
+      context = (from > 0 ? "..." : "") + lineText.slice(from, to) + (to < lineText.length ? "..." : "");
+    }
+  } else {
+    context = lines.slice(startLineIdx, endLineIdx + 1).join("\n").slice(0, 400);
+  }
+  return {
+    start_line: start.line,
+    start_col: start.col,
+    end_line: end.line,
+    end_col: end.col,
+    context
+  };
+}
+
+function formatUser(user) {
+  if (!user || typeof user !== "object") return null;
+  const fullName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
+  return {
+    id: user._id || user.id || null,
+    name: fullName || user.email || user._id || user.id || null,
+    email: user.email || null
+  };
+}
+
 function socketPackets(text) {
   if (!text.startsWith("\ufffd")) return [text];
   const packets = [];
@@ -101,8 +183,8 @@ export function schoolClient(project, signal, fetchImpl = fetch) {
     return {csrf, root: model?.rootFolder?.[0]};
   }
 
-  // Some Overleaf CE versions supply the folder IDs only in the normal joinProjectResponse.
-  async function rootFromProjectConnection() {
+  // Open a temporary Socket.IO v0.9 xhr-polling session joined to this project.
+  async function withProjectSocket(handler) {
     const query = "?projectId=" + project + "&t=";
     const handshake = await (await request("/socket.io/1/" + query + Date.now())).text();
     const sid = handshake.split(":")[0];
@@ -113,25 +195,174 @@ export function schoolClient(project, signal, fetchImpl = fetch) {
     const post = body => request(poll + Date.now(), {
       method: "POST", headers: {"Content-Type": "text/plain;charset=UTF-8"}, body
     });
+    let nextAckId = 0;
+    const pendingPackets = [];
+
+    async function readPackets() {
+      if (pendingPackets.length) return pendingPackets.splice(0);
+      const text = await (await request(poll + Date.now())).text();
+      return socketPackets(text);
+    }
+
+    async function emitWithAck(eventName, args, maxPolls = 12) {
+      const ackId = ++nextAckId;
+      await post("5:" + ackId + "+::" + JSON.stringify({name: eventName, args}));
+      const prefix = "6:::" + ackId;
+      for (let attempt = 0; attempt < maxPolls; attempt++) {
+        const packets = await readPackets();
+        for (let i = 0; i < packets.length; i++) {
+          const packet = packets[i];
+          if (packet.startsWith("2::")) {
+            await post("2::");
+            continue;
+          }
+          if (packet === prefix) {
+            pendingPackets.push(...packets.slice(i + 1));
+            return [];
+          }
+          if (packet.startsWith(prefix + "+")) {
+            pendingPackets.push(...packets.slice(i + 1));
+            try {
+              return JSON.parse(packet.slice(prefix.length + 1));
+            } catch {
+              throw new SiteError("unexpected_response", "Invalid Socket.IO ACK payload for " + eventName);
+            }
+          }
+        }
+      }
+      throw new SiteError("transport_timeout", "Timed out waiting for " + eventName + " response.");
+    }
+
     try {
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const text = await (await request(poll + Date.now())).text();
-        for (const packet of socketPackets(text)) {
-          if (packet.startsWith("2::")) await post("2::");
+      let projectModel = null;
+      let sawConnectionAccepted = false;
+      for (let attempt = 0; attempt < 6 && !projectModel; attempt++) {
+        const packets = await readPackets();
+        for (const packet of packets) {
+          if (packet.startsWith("2::")) {
+            await post("2::");
+            continue;
+          }
           if (!packet.startsWith("5:::")) continue;
           let event;
           try { event = JSON.parse(packet.slice(4)); } catch { continue; }
+          if (event.name === "connectionAccepted") {
+            sawConnectionAccepted = true;
+            continue;
+          }
           const model = event?.args?.[0]?.project;
           if (event.name !== "joinProjectResponse" || !model) continue;
           const joinedId = model._id || model.id;
           if (joinedId && joinedId !== project) throw new SiteError("wrong_project", "Joined project did not match.");
-          if (objectId.test(model.rootFolder?.[0]?._id)) return model.rootFolder[0];
+          projectModel = model;
+          break;
+        }
+        if (!projectModel && sawConnectionAccepted && attempt >= 1) {
+          const ack = await emitWithAck("joinProject", [{project_id: project}]);
+          const candidate = ack?.[1]?.project || ack?.[1];
+          if (candidate && candidate.rootFolder) projectModel = candidate;
         }
       }
-      throw new SiteError("unsupported_project_tree", "The school did not return the project's folder IDs.");
+      if (!projectModel || !objectId.test(projectModel.rootFolder?.[0]?._id)) {
+        throw new SiteError("unsupported_project_tree", "The school did not return the project's folder IDs.");
+      }
+      return await handler({projectModel, emitWithAck, post});
     } finally {
       if (!signal.aborted) await post("0::").catch(() => {});
     }
+  }
+
+  // Some Overleaf CE versions supply the folder IDs only in the normal joinProjectResponse.
+  async function rootFromProjectConnection() {
+    return await withProjectSocket(async ({projectModel}) => projectModel.rootFolder[0]);
+  }
+
+  async function review(filterPath, consume) {
+    let threads = {};
+    let threadsSupported = true;
+    try {
+      const reply = await request(projectPath + "/threads", {headers: {Accept: "application/json"}});
+      const parsed = await readJson(reply);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) threads = parsed;
+    } catch (error) {
+      if (error instanceof SiteError && error.status === "service_error" && error.message.includes("404")) {
+        threadsSupported = false;
+      } else {
+        throw error;
+      }
+    }
+
+    const socketData = await withProjectSocket(async ({projectModel, emitWithAck, post}) => {
+      const users = {};
+      for (const person of [projectModel.owner, ...(projectModel.members || [])]) {
+        const formatted = formatUser(person);
+        if (formatted?.id) users[formatted.id] = formatted;
+      }
+      let docs = collectDocs(projectModel.rootFolder[0]);
+      if (filterPath) {
+        const target = filterPath.replace(/^\/+/, "");
+        docs = docs.filter(doc => doc.path === target);
+      }
+      const commentAnchors = [];
+      const changes = [];
+      const docErrors = [];
+      for (const doc of docs) {
+        try {
+          const ack = await emitWithAck("joinDoc", [doc.id, {encodeRanges: true}]);
+          const err = ack?.[0];
+          if (err) {
+            docErrors.push({file: doc.path, error: String(err)});
+            continue;
+          }
+          const rawLines = Array.isArray(ack?.[1]) ? ack[1] : [];
+          const lines = rawLines.map(decodeWireText);
+          const ranges = [ack?.[4], ack?.[3]].find(
+            item => item && typeof item === "object" && !Array.isArray(item) && ("comments" in item || "changes" in item)
+          ) || {};
+          for (const item of ranges.comments || []) {
+            const op = item?.op || {};
+            const quote = decodeWireText(op.c || "");
+            const loc = locateSpan(lines, op.p, quote.length);
+            commentAnchors.push({
+              id: item.id || null,
+              thread_id: op.t || null,
+              file: doc.path,
+              offset: op.p ?? 0,
+              quote,
+              ...loc
+            });
+          }
+          for (const item of ranges.changes || []) {
+            const op = item?.op || {};
+            const isInsert = typeof op.i === "string";
+            const text = decodeWireText(isInsert ? op.i : (op.d || ""));
+            const loc = locateSpan(lines, op.p, isInsert ? text.length : 0);
+            const meta = item?.metadata || {};
+            changes.push({
+              id: item.id || null,
+              file: doc.path,
+              type: isInsert ? "insert" : "delete",
+              offset: op.p ?? 0,
+              text,
+              user_id: meta.user_id || null,
+              timestamp: meta.ts ?? null,
+              ...loc
+            });
+          }
+        } finally {
+          await post("5:::{\"name\":\"leaveDoc\",\"args\":[\"" + doc.id + "\"]}").catch(() => {});
+        }
+      }
+      return {users, scanned_docs: docs.map(d => d.path), comment_anchors: commentAnchors, changes, doc_errors: docErrors};
+    });
+
+    const payload = {
+      threads_supported: threadsSupported,
+      threads,
+      ...socketData
+    };
+    const encoded = new TextEncoder().encode(JSON.stringify(payload));
+    return await streamBytes(encoded, consume);
   }
 
   async function upload(name, body) {
@@ -237,6 +468,7 @@ export function schoolClient(project, signal, fetchImpl = fetch) {
     entities: consume => downloadPath(projectPath + "/entities", "application/json", consume),
     compile,
     output,
+    review,
     upload
   };
 }
