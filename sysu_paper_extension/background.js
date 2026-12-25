@@ -44,6 +44,11 @@ function connect() {
           job.pending = {resolve, reject};
           send(job.id, {kind: "data", data: toBase64(chunk)});
         }));
+      } else if (job.op === "comment_action") {
+        size = await site.commentAction(job.name || "{}", chunk => new Promise((resolve, reject) => {
+          job.pending = {resolve, reject};
+          send(job.id, {kind: "data", data: toBase64(chunk)});
+        }));
       } else if (job.op === "upload") {
         if (job.received !== job.size) throw new SiteError("protocol_error", "Incomplete file.");
         const file = new Blob(job.chunks, {type: job.mime || "application/octet-stream"});
@@ -70,7 +75,7 @@ function connect() {
     }
     if (message.kind === "request") {
       cancel();
-      if (!/^[a-f0-9]{32}$/.test(message.id) || !["snapshot","entities","upload","check","compile","output","review"].includes(message.op)) return;
+      if (!/^[a-f0-9]{32}$/.test(message.id) || !["snapshot","entities","upload","check","compile","output","review","comment_action"].includes(message.op)) return;
       active = {...message, abort: new AbortController(), chunks: [], received: 0, running: false};
       if (active.op !== "upload") {
         active.running = true;

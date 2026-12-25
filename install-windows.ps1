@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Install sysu-paper-sync (v1.5.0) on Windows into an isolated venv and register the Chrome Native Messaging host.
+  Install sysu-paper-sync (v1.6.0) on Windows into an isolated venv and register the Chrome Native Messaging host.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -WithMcp
   powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -ProjectUrl "https://latex.sysu.edu.cn/project/<24-hex-id>" -WithMcp

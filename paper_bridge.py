@@ -62,6 +62,9 @@ class BrowserTransport:
     def review(self, path, file_path=None):
         call(self.project, "review", path, file_path or None)
 
+    def comment_action(self, path, payload_json):
+        call(self.project, "comment_action", path, payload_json)
+
     def upload(self, path, name):
         call(self.project, "upload", path, name)
 
@@ -258,7 +261,7 @@ def call_endpoint(endpoint, family, authkey, project_id, operation, path=None, n
                         connection.send_bytes(encoded({"id": job, "kind": "data",
                                                        "data": base64.b64encode(block).decode("ascii")}))
                 connection.send_bytes(encoded({"id": job, "kind": "end"}))
-            output = Path(path).open("wb") if operation in ("snapshot", "entities", "compile", "output", "review") else None
+            output = Path(path).open("wb") if operation in ("snapshot", "entities", "compile", "output", "review", "comment_action") else None
             received = 0
             try:
                 while connection.poll(TIMEOUT):
@@ -378,7 +381,7 @@ def forward(connection, router, output):
         connection.send_bytes(encoded({"id": job, "kind": "error", "status": "project_not_authorized"}))
         return
     if request.get("kind") != "request" or request.get("op") not in (
-            "check", "snapshot", "entities", "upload", "compile", "output", "review"):
+            "check", "snapshot", "entities", "upload", "compile", "output", "review", "comment_action"):
         connection.send_bytes(encoded({
             "id": job, "kind": "error", "status": "unsupported_operation",
             "detail": "Reload the Chrome extension so the native host picks up the latest version."

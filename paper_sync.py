@@ -382,6 +382,9 @@ class HttpsCLI:
     def review(self, path, file_path=None):
         self.request("review", str(path), file_path or "")
 
+    def comment_action(self, path, payload_json):
+        self.request("comment_action", str(path), payload_json)
+
     def upload(self, path, name):
         self.request("upload", str(path), name, mimetypes.guess_type(name)[0] or "application/octet-stream")
 
@@ -479,6 +482,7 @@ def fetch_comments(root, project, mode, file_path=None, include_resolved=False):
         all_comments.append({
             "thread_id": tid,
             "id": anchor.get("id"),
+            "doc_id": anchor.get("doc_id"),
             "file": anchor.get("file"),
             "start_line": anchor.get("start_line"),
             "start_col": anchor.get("start_col"),
@@ -500,6 +504,7 @@ def fetch_comments(root, project, mode, file_path=None, include_resolved=False):
             all_comments.append({
                 "thread_id": tid,
                 "id": None,
+                "doc_id": None,
                 "file": None,
                 "start_line": None,
                 "start_col": None,
@@ -562,6 +567,37 @@ def fetch_comments(root, project, mode, file_path=None, include_resolved=False):
     if payload.get("doc_errors"):
         result["doc_errors"] = payload["doc_errors"]
     return result
+
+
+def run_comment_action(root, project, mode, action, thread_id, content=None, doc_id=None):
+    from paper_bridge import BridgeError
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", thread_id or ""):
+        raise ValueError("Invalid comment thread ID.")
+    payload = {"action": action, "thread_id": thread_id}
+    if action == "reply":
+        if not content or not content.strip():
+            raise ValueError("Reply content cannot be empty.")
+        payload["content"] = content
+    elif action in ("resolve", "reopen"):
+        if doc_id:
+            if not re.fullmatch(r"[a-f0-9]{24}", doc_id):
+                raise ValueError("Invalid doc ID.")
+            payload["doc_id"] = doc_id
+    else:
+        raise ValueError("Unsupported comment action: " + str(action))
+    with tempfile.TemporaryDirectory(dir=root) as temporary:
+        path = Path(temporary) / "comment_action.json"
+        transport_for(root, project, mode).comment_action(
+            path, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        )
+        try:
+            reply = json.loads(path.read_bytes())
+        except ValueError as exc:
+            raise BridgeError("unexpected_response", "The comment action response was not valid JSON.") from exc
+    if not isinstance(reply, dict):
+        raise BridgeError("unexpected_response", "Unexpected comment action response.")
+    reply.setdefault("project", project)
+    return reply
 
 
 def download_snapshot(root, project, mode, destination):
@@ -736,6 +772,15 @@ def main():
     rev.add_argument("--file", dest="file_path", help="Optional project-relative document path to scan only one file.")
     rev.add_argument("--all", dest="include_resolved", action="store_true",
                      help="Include resolved comment threads in addition to open comments.")
+    rep = actions.add_parser("reply-comment", help="Post a reply to an existing review comment thread.")
+    rep.add_argument("--thread", required=True, help="Comment thread ID from `paper-sync comments`.")
+    rep.add_argument("--content", required=True, help="Reply text content.")
+    res = actions.add_parser("resolve-comment", help="Mark an existing review comment thread as resolved.")
+    res.add_argument("--thread", required=True, help="Comment thread ID from `paper-sync comments`.")
+    res.add_argument("--doc-id", dest="doc_id", help="Optional document ID (auto-detected if omitted).")
+    reop = actions.add_parser("reopen-comment", help="Reopen a previously resolved review comment thread.")
+    reop.add_argument("--thread", required=True, help="Comment thread ID from `paper-sync comments`.")
+    reop.add_argument("--doc-id", dest="doc_id", help="Optional document ID (auto-detected if omitted).")
     bridge = actions.add_parser("setup-bridge", help="Register a user-local Chrome Native Messaging host.")
     bridge.add_argument("--project", help="Optional SYSU LaTeX project URL to authorize.")
     cli_setup = actions.add_parser("setup-https", help="Select a local Node runtime and olcli CLI entry file.")
@@ -800,6 +845,12 @@ def main():
                 result, code = compile_project(root, project, transport, args.pdf, args.log)
             elif args.action == "comments":
                 result, code = fetch_comments(root, project, transport, args.file_path, args.include_resolved), 0
+            elif args.action == "reply-comment":
+                result, code = run_comment_action(root, project, transport, "reply", args.thread, content=args.content), 0
+            elif args.action == "resolve-comment":
+                result, code = run_comment_action(root, project, transport, "resolve", args.thread, doc_id=args.doc_id), 0
+            elif args.action == "reopen-comment":
+                result, code = run_comment_action(root, project, transport, "reopen", args.thread, doc_id=args.doc_id), 0
             elif args.action == "login":
                 client = HttpsCLI(root, project)
                 client.login(args.email)

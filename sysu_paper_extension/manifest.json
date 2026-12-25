@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SYSU LaTeX 后台发布",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "在本机命令行发起发布时，通过 HTTPS 更新已绑定的中大 LaTeX 论文项目。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA01xJrL8JPrTQWPpltYcJ/f+j8vPSnE6LgekmhLgRg1Fu7Y9rzexuQSg2s38z2zRy1cFc2Q6Y9ZlfLr0n3CBSLC/WkgCOI9oRhcTw/qgwjeTc9I3u5kzLwtmYLlpKzFmZrhzwkcHh4izC0XN/LdooOMQL/65YBU9GFmjZURNS1q1MTU+N6KEFzsTqqYG3yp4Vm21VzNTphG3/uvbMcNLw1Wqf+gbL79Zz871G00g5GmQve+riqk/gamlEqdX91GTZs7clOR1linsmBlWnKBJrgcO2GhydzRcWNAIWepQY2MHJOy1oWd5YI3PgkpuddDI06DucBq3vvueOOVbtYZRmTQIDAQAB",
   "minimum_chrome_version": "120",

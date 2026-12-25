@@ -39,6 +39,10 @@ async function run() {
     const file = await open(path, "w");
     try { await client.review(name || "", block => file.writeFile(block)); }
     finally { await file.close(); }
+  } else if (op === "comment_action") {
+    const file = await open(path, "w");
+    try { await client.commentAction(name || "{}", block => file.writeFile(block)); }
+    finally { await file.close(); }
   } else if (op === "upload") {
     const data = await readFile(path);
     await client.upload(name, new Blob([data], {type: mime}));

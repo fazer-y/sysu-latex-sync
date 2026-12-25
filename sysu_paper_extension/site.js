@@ -104,6 +104,145 @@ function locateSpan(lines, offset, length) {
   };
 }
 
+function findDocByPath(folder, targetPath, prefix = "") {
+  if (!folder || typeof folder !== "object") return null;
+  for (const doc of folder.docs || []) {
+    if (doc && objectId.test(doc._id) && typeof doc.name === "string" && (prefix + doc.name) === targetPath) {
+      return doc._id;
+    }
+  }
+  for (const child of folder.folders || []) {
+    if (child && typeof child.name === "string") {
+      const found = findDocByPath(child, targetPath, prefix + child.name + "/");
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function splitLineTokens(text) {
+  const parts = text.split("\n");
+  return parts.map((line, i) => (i < parts.length - 1 ? line + "\n" : line));
+}
+
+function trimHunk(offset, delText, insText) {
+  let start = 0;
+  const maxPrefix = Math.min(delText.length, insText.length);
+  while (start < maxPrefix && delText.charCodeAt(start) === insText.charCodeAt(start)) start++;
+  let delEnd = delText.length;
+  let insEnd = insText.length;
+  while (delEnd > start && insEnd > start && delText.charCodeAt(delEnd - 1) === insText.charCodeAt(insEnd - 1)) {
+    delEnd--;
+    insEnd--;
+  }
+  return {
+    offset: offset + start,
+    del: delText.slice(start, delEnd),
+    ins: insText.slice(start, insEnd)
+  };
+}
+
+function applyOpsLocally(text, ops) {
+  let current = text;
+  for (const op of ops) {
+    if (typeof op.d === "string") {
+      if (current.slice(op.p, op.p + op.d.length) !== op.d) {
+        throw new SiteError("ot_error", "Local OT verification failed on delete.");
+      }
+      current = current.slice(0, op.p) + current.slice(op.p + op.d.length);
+    }
+    if (typeof op.i === "string") {
+      current = current.slice(0, op.p) + op.i + current.slice(op.p);
+    }
+  }
+  return current;
+}
+
+function computeOtOps(oldText, newText) {
+  if (oldText === newText) return [];
+  const oldTokens = splitLineTokens(oldText);
+  const newTokens = splitLineTokens(newText);
+  let prefix = 0;
+  while (prefix < oldTokens.length && prefix < newTokens.length && oldTokens[prefix] === newTokens[prefix]) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < (oldTokens.length - prefix) &&
+    suffix < (newTokens.length - prefix) &&
+    oldTokens[oldTokens.length - 1 - suffix] === newTokens[newTokens.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  let baseOffset = 0;
+  for (let i = 0; i < prefix; i++) baseOffset += oldTokens[i].length;
+
+  const a = oldTokens.slice(prefix, oldTokens.length - suffix);
+  const b = newTokens.slice(prefix, newTokens.length - suffix);
+  const hunks = [];
+
+  if (a.length * b.length <= 2500000) {
+    const n = a.length;
+    const m = b.length;
+    const dp = new Int32Array((n + 1) * (m + 1));
+    const stride = m + 1;
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        if (a[i] === b[j]) {
+          dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)] + 1;
+        } else {
+          const down = dp[(i + 1) * stride + j];
+          const right = dp[i * stride + (j + 1)];
+          dp[i * stride + j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0, j = 0, pos = baseOffset;
+    let curOffset = pos, delBuf = "", insBuf = "";
+    const flush = () => {
+      if (delBuf || insBuf) {
+        const trimmed = trimHunk(curOffset, delBuf, insBuf);
+        if (trimmed.del || trimmed.ins) hunks.push(trimmed);
+        delBuf = "";
+        insBuf = "";
+      }
+    };
+    while (i < n || j < m) {
+      if (i < n && j < m && a[i] === b[j]) {
+        flush();
+        pos += a[i].length;
+        i++;
+        j++;
+      } else if (i < n && (j === m || dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)])) {
+        if (!delBuf && !insBuf) curOffset = pos;
+        delBuf += a[i];
+        pos += a[i].length;
+        i++;
+      } else {
+        if (!delBuf && !insBuf) curOffset = pos;
+        insBuf += b[j];
+        j++;
+      }
+    }
+    flush();
+  } else {
+    const trimmed = trimHunk(baseOffset, a.join(""), b.join(""));
+    if (trimmed.del || trimmed.ins) hunks.push(trimmed);
+  }
+
+  // Emit from highest offset to lowest so earlier offsets never shift.
+  hunks.sort((x, y) => y.offset - x.offset);
+  const ops = [];
+  for (const h of hunks) {
+    if (h.del) ops.push({p: h.offset, d: h.del});
+    if (h.ins) ops.push({p: h.offset, i: h.ins});
+  }
+  if (applyOpsLocally(oldText, ops) !== newText) {
+    throw new SiteError("ot_error", "Computed OT operations failed local self-check.");
+  }
+  return ops;
+}
+
 function formatUser(user) {
   if (!user || typeof user !== "object") return null;
   const fullName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
@@ -192,15 +331,15 @@ export function schoolClient(project, signal, fetchImpl = fetch) {
       throw new SiteError("unsupported_project_tree", "The project did not offer a compatible file tree.");
     }
     const poll = "/socket.io/1/xhr-polling/" + encodeURIComponent(sid) + query;
-    const post = body => request(poll + Date.now(), {
-      method: "POST", headers: {"Content-Type": "text/plain;charset=UTF-8"}, body
+    const post = (body, timeoutMs = 15000) => request(poll + Date.now(), {
+      method: "POST", timeoutMs, headers: {"Content-Type": "text/plain;charset=UTF-8"}, body
     });
     let nextAckId = 0;
     const pendingPackets = [];
 
-    async function readPackets() {
+    async function readPackets(timeoutMs) {
       if (pendingPackets.length) return pendingPackets.splice(0);
-      const text = await (await request(poll + Date.now())).text();
+      const text = await (await request(poll + Date.now(), timeoutMs ? {timeoutMs} : {})).text();
       return socketPackets(text);
     }
 
@@ -266,9 +405,9 @@ export function schoolClient(project, signal, fetchImpl = fetch) {
       if (!projectModel || !objectId.test(projectModel.rootFolder?.[0]?._id)) {
         throw new SiteError("unsupported_project_tree", "The school did not return the project's folder IDs.");
       }
-      return await handler({projectModel, emitWithAck, post});
+      return await handler({projectModel, emitWithAck, post, readPackets, nextId: () => ++nextAckId});
     } finally {
-      if (!signal.aborted) await post("0::").catch(() => {});
+      if (!signal.aborted) await post("0::", 5000).catch(() => {});
     }
   }
 
@@ -326,6 +465,7 @@ export function schoolClient(project, signal, fetchImpl = fetch) {
             commentAnchors.push({
               id: item.id || null,
               thread_id: op.t || null,
+              doc_id: doc.id,
               file: doc.path,
               offset: op.p ?? 0,
               quote,
@@ -365,11 +505,121 @@ export function schoolClient(project, signal, fetchImpl = fetch) {
     return await streamBytes(encoded, consume);
   }
 
+  async function patchExistingDoc(docId, newText, emitWithAck, post, readPackets, nextId, state) {
+    const ack = await emitWithAck("joinDoc", [docId, {encodeRanges: true}]);
+    if (ack?.[0]) throw new SiteError("ot_error", "joinDoc failed: " + String(ack[0]));
+    const rawLines = Array.isArray(ack?.[1]) ? ack[1] : [];
+    const version = ack?.[2];
+    if (typeof version !== "number") throw new SiteError("ot_error", "Missing document version from joinDoc.");
+    const ranges = [ack?.[4], ack?.[3]].find(
+      item => item && typeof item === "object" && !Array.isArray(item) && ("comments" in item || "changes" in item)
+    ) || {};
+    state.hasAnnotations = Boolean((ranges.comments && ranges.comments.length) || (ranges.changes && ranges.changes.length));
+    const oldText = rawLines.map(decodeWireText).join("\n");
+    const ops = computeOtOps(oldText, newText);
+    try {
+      if (ops.length === 0) return true;
+      const deadline = Date.now() + 20000;
+      const seen = [];
+      const ackId = nextId();
+      const ackPrefix = "6:::" + ackId;
+      // Keep a concurrent GET poll open while posting applyOtUpdate with Socket.IO ACK callback.
+      let pollPromise = readPackets(20000);
+      const postReply = await post("5:" + ackId + "+::" + JSON.stringify({
+        name: "applyOtUpdate",
+        args: [docId, {doc: docId, op: ops, v: version}]
+      }), 15000);
+      const postBody = (await postReply.text()).trim();
+      seen.push("post=" + postReply.status + ":" + postBody.slice(0, 40));
+
+      while (Date.now() < deadline) {
+        let packets;
+        try {
+          packets = await pollPromise;
+        } catch (err) {
+          if (err?.name === "TimeoutError" || err?.name === "AbortError") break;
+          throw err;
+        }
+        for (const packet of packets) {
+          if (packet.startsWith("2::")) {
+            await post("2::", 5000);
+            seen.push("2::");
+            continue;
+          }
+          if (packet.startsWith("0::") || packet.startsWith("7:::")) {
+            throw new SiteError("ot_error", "Socket closed/errored during OT update: " + packet.slice(0, 160) + " (" + seen.join(", ") + ")");
+          }
+          if (packet === ackPrefix) {
+            seen.push("ack:ok");
+            continue;
+          }
+          if (packet.startsWith(ackPrefix + "+")) {
+            let ackArgs;
+            try { ackArgs = JSON.parse(packet.slice(ackPrefix.length + 1)); } catch { ackArgs = [packet]; }
+            if (Array.isArray(ackArgs) && ackArgs[0]) {
+              throw new SiteError("ot_error", "applyOtUpdate callback error: " + JSON.stringify(ackArgs));
+            }
+            seen.push("ack:" + JSON.stringify(ackArgs));
+            continue;
+          }
+          if (!packet.startsWith("5:::")) {
+            seen.push(packet.slice(0, 80));
+            continue;
+          }
+          let event;
+          try { event = JSON.parse(packet.slice(4)); } catch { seen.push(packet.slice(0, 80)); continue; }
+          seen.push("5:" + (event.name || "?"));
+          if (event.name === "otUpdateApplied") {
+            const info = event.args?.[0];
+            if (!info || !info.doc || info.doc === docId) return true;
+          }
+          if (event.name === "otUpdateError" || event.name === "forceDisconnect" || event.name === "connectionRejected") {
+            throw new SiteError("ot_error", "Overleaf rejected OT update (" + event.name + "): " + JSON.stringify(event.args || []));
+          }
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 500) break;
+        pollPromise = readPackets(Math.max(2000, remaining));
+      }
+      throw new SiteError("ot_error", "Timed out waiting for otUpdateApplied (seen: " + seen.join(", ") + ")");
+    } finally {
+      await post("5:::{\"name\":\"leaveDoc\",\"args\":[\"" + docId + "\"]}", 5000).catch(() => {});
+    }
+  }
+
+  async function tryOtUpload(name, body) {
+    let newText;
+    try {
+      const rawBytes = new Uint8Array(await body.arrayBuffer());
+      newText = new TextDecoder("utf-8", {fatal: true}).decode(rawBytes);
+    } catch {
+      return false; // Binary file -> use regular multipart upload.
+    }
+    const state = {hasAnnotations: false};
+    try {
+      return await withProjectSocket(async ({projectModel, emitWithAck, post, readPackets, nextId}) => {
+        const docId = findDocByPath(projectModel.rootFolder[0], name);
+        if (!docId) return false; // New file or non-doc file -> use regular multipart upload.
+        return await patchExistingDoc(docId, newText, emitWithAck, post, readPackets, nextId, state);
+      });
+    } catch (error) {
+      // Never silently overwrite a document that has active comments or tracked changes via full-file upload.
+      if (state.hasAnnotations) throw error;
+      if (error instanceof SiteError && ["authorization_required", "permission_denied", "wrong_project", "rate_limited"].includes(error.status)) {
+        throw error;
+      }
+      return false;
+    }
+  }
+
   async function upload(name, body) {
     const parts = typeof name === "string" ? name.split("/") : [];
     if (!parts.length || parts.some(p => !p || p === "." || p === ".." || /[\\:\0]/.test(p))) {
       throw new SiteError("invalid_path", "A project-relative file path is required.");
     }
+    // Prefer minimal-diff OT update for existing text documents so inline review comments stay anchored.
+    if (await tryOtUpload(name, body)) return;
+
     const filename = parts.pop();
     const page = await projectPage();
     let folder = page.root || await rootFromProjectConnection();
@@ -399,6 +649,108 @@ export function schoolClient(project, signal, fetchImpl = fetch) {
     if (receipt.success === false || (receipt.success !== true && !objectId.test(receipt.entity_id || ""))) {
       throw new SiteError("upload_unconfirmed", "The school did not acknowledge the file.");
     }
+  }
+
+  async function postJsonAllowEmpty(path, csrf, payload) {
+    const reply = await request(path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "X-Csrf-Token": csrf
+      },
+      body: JSON.stringify(payload ?? {})
+    });
+    if (reply.status === 204) return {};
+    const text = await reply.text();
+    if (!text.trim()) return {};
+    if (reply.headers.get("content-type")?.includes("text/html")) {
+      throw new SiteError("authorization_required", "The school returned an HTML page instead of JSON.");
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      return {raw: text.slice(0, 200)};
+    }
+  }
+
+  async function findDocIdForThread(threadId) {
+    return await withProjectSocket(async ({projectModel, emitWithAck, post}) => {
+      const docs = collectDocs(projectModel.rootFolder[0]);
+      for (const doc of docs) {
+        try {
+          const ack = await emitWithAck("joinDoc", [doc.id, {encodeRanges: true}]);
+          if (ack?.[0]) continue;
+          const ranges = [ack?.[4], ack?.[3]].find(
+            item => item && typeof item === "object" && !Array.isArray(item) && ("comments" in item || "changes" in item)
+          ) || {};
+          if ((ranges.comments || []).some(item => item?.op?.t === threadId)) {
+            return doc.id;
+          }
+        } finally {
+          await post("5:::{\"name\":\"leaveDoc\",\"args\":[\"" + doc.id + "\"]}").catch(() => {});
+        }
+      }
+      return null;
+    });
+  }
+
+  async function commentAction(rawArgs, consume) {
+    let args;
+    try {
+      args = JSON.parse(rawArgs || "{}");
+    } catch {
+      throw new SiteError("invalid_request", "Invalid comment action arguments.");
+    }
+    const action = args.action;
+    const threadId = args.thread_id;
+    if (typeof threadId !== "string" || !/^[A-Za-z0-9_-]{6,64}$/.test(threadId)) {
+      throw new SiteError("invalid_request", "Invalid comment thread ID.");
+    }
+    const page = await projectPage();
+    let result;
+    if (action === "reply") {
+      if (typeof args.content !== "string" || !args.content.trim()) {
+        throw new SiteError("invalid_request", "Reply content cannot be empty.");
+      }
+      const receipt = await postJsonAllowEmpty(
+        projectPath + "/thread/" + encodeURIComponent(threadId) + "/messages",
+        page.csrf,
+        {content: args.content}
+      );
+      result = {status: "replied", thread_id: threadId, receipt};
+    } else if (action === "resolve" || action === "reopen") {
+      let docId = (typeof args.doc_id === "string" && objectId.test(args.doc_id)) ? args.doc_id : null;
+      if (!docId) docId = await findDocIdForThread(threadId);
+      let receipt;
+      let usedDocScoped = false;
+      if (docId) {
+        try {
+          receipt = await postJsonAllowEmpty(
+            projectPath + "/doc/" + docId + "/thread/" + encodeURIComponent(threadId) + "/" + action,
+            page.csrf,
+            {}
+          );
+          usedDocScoped = true;
+        } catch (error) {
+          if (!(error instanceof SiteError && error.status === "service_error" && error.message.includes("404"))) {
+            throw error;
+          }
+        }
+      }
+      if (!usedDocScoped) {
+        receipt = await postJsonAllowEmpty(
+          projectPath + "/thread/" + encodeURIComponent(threadId) + "/" + action,
+          page.csrf,
+          {}
+        );
+      }
+      result = {status: action === "resolve" ? "resolved" : "reopened", thread_id: threadId, doc_id: docId, receipt};
+    } else {
+      throw new SiteError("invalid_request", "Unsupported comment action.");
+    }
+    const encoded = new TextEncoder().encode(JSON.stringify(result));
+    return await streamBytes(encoded, consume);
   }
 
   async function streamBytes(bytes, consume) {
@@ -469,6 +821,7 @@ export function schoolClient(project, signal, fetchImpl = fetch) {
     compile,
     output,
     review,
+    commentAction,
     upload
   };
 }

@@ -117,22 +117,74 @@ class School(BaseHTTPRequestHandler):
         site = self.server
         if urlsplit(self.path).path == "/socket.io/1/xhr-polling/testsession":
             raw = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8", errors="replace")
+            ack_id = None
+            payload = None
             if raw.startswith("5:") and "+::" in raw:
                 head, rest = raw.split("+::", 1)
                 ack_id = head.split(":", 1)[1]
                 payload = json.loads(rest)
-                if payload.get("name") == "joinDoc":
-                    doc_id = payload["args"][0]
-                    doc_info = getattr(site, "doc_state", {}).get(doc_id, {"lines": [], "ranges": {}})
-                    ack = "6:::" + ack_id + "+" + json.dumps(
-                        [None, doc_info["lines"], 1, [], doc_info["ranges"]], ensure_ascii=False
+            elif raw.startswith("5:::"):
+                payload = json.loads(raw[4:])
+            if payload and payload.get("name") == "joinDoc" and ack_id is not None:
+                doc_id = payload["args"][0]
+                doc_info = getattr(site, "doc_state", {}).get(doc_id, {"lines": [], "ranges": {}, "version": 1})
+                ack = "6:::" + ack_id + "+" + json.dumps(
+                    [None, doc_info["lines"], doc_info.get("version", 1), [], doc_info["ranges"]], ensure_ascii=False
+                )
+                site.socket_queue.append(ack)
+            elif payload and payload.get("name") == "applyOtUpdate":
+                doc_id, upd = payload["args"]
+                doc_info = getattr(site, "doc_state", {}).get(doc_id)
+                if doc_info is not None and upd.get("v") == doc_info.get("version", 1):
+                    text = "\n".join(
+                        line.encode("latin1").decode("utf-8") if all(ord(c) <= 255 for c in line) else line
+                        for line in doc_info["lines"]
                     )
-                    site.socket_queue.append(ack)
+                    comments = doc_info["ranges"].get("comments", [])
+                    for op in upd.get("op", []):
+                        p = op["p"]
+                        if "d" in op:
+                            d = op["d"]
+                            assert text[p:p + len(d)] == d
+                            text = text[:p] + text[p + len(d):]
+                            for cm in comments:
+                                if cm["op"]["p"] >= p + len(d):
+                                    cm["op"]["p"] -= len(d)
+                        if "i" in op:
+                            ins = op["i"]
+                            text = text[:p] + ins + text[p:]
+                            for cm in comments:
+                                if cm["op"]["p"] >= p:
+                                    cm["op"]["p"] += len(ins)
+                    doc_info["lines"] = [ln.encode("utf-8").decode("latin1") for ln in text.split("\n")]
+                    doc_info["version"] = doc_info.get("version", 1) + 1
+                    if doc_info.get("path"):
+                        site.files[doc_info["path"]] = text.encode("utf-8")
+                    site.ot_updates = getattr(site, "ot_updates", [])
+                    site.ot_updates.append((doc_id, upd["op"]))
+                    if ack_id is not None:
+                        site.socket_queue.append("6:::" + ack_id)
+                    applied = "5:::" + json.dumps({"name": "otUpdateApplied", "args": [{"v": upd["v"], "doc": doc_id}]})
+                    site.socket_queue.append(applied)
             return self.reply(200, b"1", "text/plain")
         if self.headers.get("X-Csrf-Token") != "fixture-csrf" or site.expired:
             return self.reply(403, b"{}")
         uri = urlsplit(self.path)
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if uri.path.startswith(BASE + "/thread/") and uri.path.endswith("/messages"):
+            tid = uri.path.split("/thread/", 1)[1].rsplit("/messages", 1)[0]
+            data = json.loads(body)
+            site.threads.setdefault(tid, {"resolved": False, "messages": []})["messages"].append({
+                "id": "m_new", "timestamp": 1735094300000, "content": data["content"],
+                "user": {"id": "u" * 24, "first_name": "Author"},
+            })
+            return self.reply(204, b"", "text/plain")
+        if "/thread/" in uri.path and (uri.path.endswith("/resolve") or uri.path.endswith("/reopen")):
+            action = uri.path.rsplit("/", 1)[1]
+            tid = uri.path.split("/thread/", 1)[1].rsplit("/" + action, 1)[0]
+            if tid in getattr(site, "threads", {}):
+                site.threads[tid]["resolved"] = (action == "resolve")
+            return self.reply(204, b"", "text/plain")
         if uri.path == BASE + "/compile":
             prefix = BASE + "/user/" + ("c" * 24) + "/build/b1/output/"
             if getattr(site, "compile_fail", False):
@@ -321,6 +373,8 @@ class Publication(unittest.TestCase):
                 offset_quote = len(line1) + 1 + len("这里测试 ")
                 site.doc_state = {
                     doc_main_id: {
+                        "path": "main.tex",
+                        "version": 7,
                         "lines": [line1, wire_line2],
                         "ranges": {
                             "comments": [
@@ -369,6 +423,39 @@ class Publication(unittest.TestCase):
                 self.assertEqual(all_rev["comment_count"], 2)
                 only_file = cli("--worktree", str(paper2), "comments", "--file", "main.tex", "--all")
                 self.assertEqual(only_file["comment_count"], 1)
+                self.assertEqual(only_file["comments"][0]["doc_id"], doc_main_id)
+
+                # Test reply-comment, resolve-comment (auto doc_id), and reopen-comment.
+                rep = cli("--worktree", str(paper2), "reply-comment", "--thread", "t_open", "--content", "已按建议修改")
+                self.assertEqual(rep["status"], "replied")
+                after_rep = cli("--worktree", str(paper2), "comments", "--file", "main.tex")
+                self.assertEqual(len(after_rep["comments"][0]["messages"]), 2)
+                self.assertEqual(after_rep["comments"][0]["messages"][1]["content"], "已按建议修改")
+
+                res = cli("--worktree", str(paper2), "resolve-comment", "--thread", "t_open")
+                self.assertEqual(res["status"], "resolved")
+                self.assertEqual(res["doc_id"], doc_main_id)
+                self.assertEqual(cli("--worktree", str(paper2), "comments", "--file", "main.tex")["comment_count"], 0)
+
+                reop = cli("--worktree", str(paper2), "reopen-comment", "--thread", "t_open", "--doc-id", doc_main_id)
+                self.assertEqual(reop["status"], "reopened")
+                self.assertEqual(cli("--worktree", str(paper2), "comments", "--file", "main.tex")["comment_count"], 1)
+
+                # Test OT minimal-diff publish preserves inline comment and shifts its line from 2 -> 3!
+                site.files["main.tex"] = (line1 + "\n这里测试 the typeset article 结尾").encode("utf-8")
+                (paper2 / "main.tex").write_bytes(site.files["main.tex"])
+                cli("--worktree", str(paper2), "init", "--project", URL, "--from-remote", "--force")
+                uploads_before = len(site.uploads)
+                (paper2 / "main.tex").write_bytes(
+                    ("Inserted top line\n" + line1 + "\n这里测试 the typeset article 结尾").encode("utf-8")
+                )
+                ot_pub = cli("--worktree", str(paper2), "publish", "--", "main.tex")
+                self.assertEqual(ot_pub["status"], "verified")
+                self.assertEqual(len(site.uploads), uploads_before)  # Did NOT fall back to full-file /upload!
+                self.assertEqual(len(getattr(site, "ot_updates", [])), 1)
+                shifted = cli("--worktree", str(paper2), "comments", "--file", "main.tex")
+                self.assertEqual(shifted["comments"][0]["start_line"], 3)
+                self.assertEqual(shifted["comments"][0]["quote"], "the typeset article")
             finally:
                 process.stdin.close()
                 try:

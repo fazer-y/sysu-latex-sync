@@ -87,12 +87,33 @@ def main():
 
     @server.tool()
     async def list_comments(file_path: str = "", include_resolved: bool = False) -> dict:
-        """Fetch review comments (with file, line/col, quoted text, messages) and tracked-change suggestions."""
+        """Fetch review comments (with file, doc_id, line/col, quoted text, messages) and tracked-change suggestions."""
         arguments = ["comments"]
         if file_path:
             arguments.extend(["--file", file_path])
         if include_resolved:
             arguments.append("--all")
+        return await invoke(*arguments)
+
+    @server.tool()
+    async def reply_comment(thread_id: str, content: str) -> dict:
+        """Reply to an existing review comment thread after addressing the feedback."""
+        return await invoke("reply-comment", "--thread", thread_id, "--content", content)
+
+    @server.tool()
+    async def resolve_comment(thread_id: str, doc_id: str = "") -> dict:
+        """Mark a review comment thread as resolved (only when explicitly requested by the author)."""
+        arguments = ["resolve-comment", "--thread", thread_id]
+        if doc_id:
+            arguments.extend(["--doc-id", doc_id])
+        return await invoke(*arguments)
+
+    @server.tool()
+    async def reopen_comment(thread_id: str, doc_id: str = "") -> dict:
+        """Reopen a previously resolved review comment thread."""
+        arguments = ["reopen-comment", "--thread", thread_id]
+        if doc_id:
+            arguments.extend(["--doc-id", doc_id])
         return await invoke(*arguments)
 
     server.run(transport="stdio")
